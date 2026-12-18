@@ -45,7 +45,7 @@ If the answer is not in the notes, say "I could not find the answer in the provi
 
     # Step D: Call the Gemini API to generate the final cited answer
     response = client.models.generate_content(
-        model="gemini-4-hydrogen",
+        model="gemini-3.5-flash-lite",
         contents=prompt
     )
 
