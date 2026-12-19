@@ -378,6 +378,61 @@ Return ONLY a valid JSON object with no extra text or markdown fences, using the
         config={"response_mime_type": "application/json"},
     )
     return json.loads(response.text)
+
+def ask_study_assistant_with_mode(
+    question: str,
+    mode: str = "normal",
+    top_k: int = 8,
+    session_id: str = "default",
+) -> str:
+    """
+    Answers a student's question using the indexed PDF in one of three modes:
+    - "normal": balanced cited answer
+    - "eli10": simple analogy & plain-English explanation
+    - "exam": formal, structured, point-wise answer written for full university marks
+    """
+    matches = search_vector_store(question, top_k=top_k, session_id=session_id)
+    if not matches:
+        return "I could not find any indexed PDF content for this session. Please upload a PDF first."
+
+    context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+
+    mode_key = (mode or "normal").strip().lower()
+    if mode_key == "eli10":
+        style_instruction = """Explain this as if you are teaching a curious 10-year-old.
+- Use super simple everyday language (no scary jargon without explaining it).
+- Include ONE fun, relatable real-world analogy.
+- Keep it short, clear, and engaging.
+- Still cite the source page number(s) like [Page 3] for facts from the notes."""
+    elif mode_key == "exam":
+        style_instruction = """Write a formal, high-scoring university exam answer (5 to 10 mark style).
+Structure it cleanly in Markdown with:
+- **Definition / Introduction** (1-2 crisp formal sentences)
+- **Key Points / Core Concepts** (numbered or bulleted, bold key terms)
+- **Working / Architecture / Example** (if present in the notes)
+- **Conclusion / Significance** (1-2 sentences)
+Cite the source page number(s) like [Page 3] inline."""
+    else:
+        style_instruction = """Give a clear, balanced, accurate answer based on the notes.
+Always cite the page number(s) in brackets like [Page 3] whenever you state a fact."""
+
+    prompt = f"""You are a helpful study assistant. Answer the student's question using ONLY the provided notes below.
+{style_instruction}
+If the answer is not in the notes, say "I could not find the answer in the provided PDF."
+
+--- NOTES ---
+{context}
+
+--- QUESTION ---
+{question}
+
+--- ANSWER ---"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+    )
+    return response.text
 # This block only runs when you execute this file directly (python src\rag.py)
 if __name__ == "__main__":
     test_question = "What are the characteristics of data and the different types of data?"

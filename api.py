@@ -14,6 +14,7 @@ from chunker import chunk_pages
 from embedder import build_vector_store
 from rag import (
     ask_study_assistant,
+    ask_study_assistant_with_mode,
     generate_flashcards,
     generate_summary,
     generate_quiz,
@@ -242,3 +243,28 @@ def mind_map_endpoint(request: MindMapRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate mind map: {str(e)}")
+
+
+class AskModeRequest(BaseModel):
+    question: str
+    mode: str = "normal"  # "normal", "eli10", or "exam"
+    top_k: int = 8
+    session_id: str = "default"
+
+
+@app.post("/ask-mode")
+@app.post("/api/ask-mode")
+def ask_mode_endpoint(request: AskModeRequest):
+    """Answers a question in 'normal', 'eli10', or 'exam' mode with page citations."""
+    if not request.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+    try:
+        answer = ask_study_assistant_with_mode(
+            question=request.question.strip(),
+            mode=request.mode,
+            top_k=min(max(request.top_k, 1), 20),
+            session_id=request.session_id,
+        )
+        return {"answer": answer, "mode": request.mode}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate answer: {str(e)}")
