@@ -322,6 +322,62 @@ Return ONLY a valid JSON object with no extra text or markdown fences, using the
         config={"response_mime_type": "application/json"},
     )
     return json.loads(response.text)
+
+
+def generate_mind_map(session_id: str = "default", focus_topic: str = "") -> dict:
+    """
+    Generates a clean Mermaid.js flowchart/mind map showing how the main topics
+    and concepts in the indexed PDF connect to each other.
+    """
+    if focus_topic.strip():
+        matches = search_vector_store(focus_topic.strip(), top_k=10, session_id=session_id)
+        context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches) if matches else ""
+    else:
+        context = _get_session_context(
+            session_id,
+            "overview main topics architecture concepts relationships",
+            max_chunks=24,
+        )
+
+    if not context:
+        return {
+            "title": "",
+            "mermaid_code": "",
+            "key_connections": [],
+        }
+
+    focus_instruction = (
+        f'Focus the mind map around the topic: "{focus_topic.strip()}".'
+        if focus_topic.strip()
+        else "Map out the major chapters, concepts, and how they connect across the entire document."
+    )
+
+    prompt = f"""You are a study assistant creating a visual concept map for a student.
+{focus_instruction}
+Using ONLY the PDF notes below, return a valid Mermaid.js top-down flowchart (`flowchart TD`) that clearly visualizes how the key concepts connect.
+
+Strict Mermaid syntax rules so it renders without errors:
+- Start the code with `flowchart TD`
+- Use simple alphanumeric node IDs like A, B, C1, C2
+- Wrap ALL node labels in double quotes, e.g. `A["Client-Server Architecture"]`
+- Do NOT use parentheses (), brackets [], curly braces {{}}, or quotes inside node labels
+- Keep labels short (2-5 words max) and aim for 10-16 nodes total
+- Do NOT include markdown backticks (```) inside the string
+
+Return ONLY a valid JSON object with no extra text or markdown fences, using these exact keys:
+- "title": short descriptive title for the map
+- "mermaid_code": the raw Mermaid.js code string starting with `flowchart TD`
+- "key_connections": array of 3-5 short strings summarizing the most important relationships shown (with [Page X] citations)
+
+--- PDF NOTES ---
+{context}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
 # This block only runs when you execute this file directly (python src\rag.py)
 if __name__ == "__main__":
     test_question = "What are the characteristics of data and the different types of data?"

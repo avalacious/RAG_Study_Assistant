@@ -20,6 +20,7 @@ from rag import (
     evaluate_teach_back,
     generate_weak_spot_quiz,
     predict_exam_questions,
+    generate_mind_map,
 )
 # 1. Initialize the FastAPI app
 app = FastAPI(title="Hybrid RAG Study Assistant API")
@@ -219,3 +220,25 @@ def exam_predictor_endpoint(request: ExamPredictorRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to predict exam questions: {str(e)}")
+
+class MindMapRequest(BaseModel):
+    session_id: str = "default"
+    focus_topic: str = ""
+
+
+@app.post("/mind-map")
+@app.post("/api/mind-map")
+def mind_map_endpoint(request: MindMapRequest):
+    """Generates a Mermaid.js concept/mind map from the indexed PDF."""
+    try:
+        result = generate_mind_map(
+            session_id=request.session_id,
+            focus_topic=request.focus_topic,
+        )
+        if not result.get("mermaid_code"):
+            raise HTTPException(status_code=404, detail="No indexed PDF found for this session.")
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate mind map: {str(e)}")
