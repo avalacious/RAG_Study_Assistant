@@ -4,6 +4,7 @@ import sys
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from fastapi.responses import FileResponse
 
 # Add the 'src' folder to Python's path FIRST
 sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
@@ -268,3 +269,60 @@ def ask_mode_endpoint(request: AskModeRequest):
         return {"answer": answer, "mode": request.mode}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate answer: {str(e)}")
+
+
+
+@app.get("/pdf/{session_id}")
+@app.get("/api/pdf/{session_id}")
+def get_session_pdf(session_id: str):
+    """
+    Serves the uploaded PDF file for a given session so the frontend
+    can open it in a side-by-side viewer and jump straight to #page=N.
+    """
+    safe_id = "".join(c for c in session_id if c.isalnum() or c in ("-", "_")) or "default"
+    upload_dir = "/tmp/uploads" if os.getenv("VERCEL") else "uploads"
+
+    # Look for a PDF saved for this session (e.g. session_id.pdf or inside a session folder)
+    direct_path = os.path.join(upload_dir, f"{safe_id}.pdf")
+    if os.path.exists(direct_path):
+        return FileResponse(
+            direct_path,
+            media_type="application/pdf",
+            headers={"Content-Disposition": "inline"},
+        )
+
+    # Fallback: check if a file in upload_dir matches the session prefix
+    if os.path.isdir(upload_dir):
+        for fname in os.listdir(upload_dir):
+            if fname.lower().endswith(".pdf") and safe_id in fname:
+                return FileResponse(
+                    os.path.join(upload_dir, fname),
+                    media_type="application/pdf",
+                    headers={"Content-Disposition": "inline"},
+                )
+
+    raise HTTPException(status_code=404, detail="No PDF file found for this session.")
+
+
+@app.get("/page/{session_id}/{page_number}")
+@app.get("/api/page/{session_id}/{page_number}")
+def get_page_chunks(session_id: str, page_number: int):
+    """
+    Returns the indexed text chunks for a specific page number from ChromaDB
+    (useful as a quick preview popover or fallback on serverless).
+    """
+    try:
+        from embedder import get_collection
+        collection = get_collection(session_id)
+        results = collection.get(
+            where={"page": page_number},
+            include=["documents", "metadatas"],
+        )
+        docs = results.get("documents") or []
+        return {
+            "page": page_number,
+            "chunks": docs,
+            "text": "\n\n".join(docs),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch page content: {str(e)}")
