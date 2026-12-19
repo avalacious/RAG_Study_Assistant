@@ -1,7 +1,8 @@
+import json
 import os
 from dotenv import load_dotenv  # Reads GEMINI_API_KEY from your .env file
 from google import genai  # Official Google GenAI SDK
-from embedder import search_vector_store  # Reuses your Gemini-embedding ChromaDB search
+from embedder import get_collection, search_vector_store  # Reuses your Gemini-embedding ChromaDB setup
 
 # 1. Load environment variables from the .env file in the project root
 load_dotenv()
@@ -41,11 +42,172 @@ If the answer is not in the notes, say "I could not find the answer in the provi
     # Step D: Call the Gemini API to generate the final cited answer
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
-        contents=prompt
+        contents=prompt,
     )
 
     return response.text
 
+
+def _get_session_context(
+    session_id: str,
+    query: str = "overview main concepts definitions",
+    max_chunks: int = 24,
+) -> str:
+    """
+    Pulls chunks spread evenly across ALL pages of the user's indexed PDF
+    so summaries, flashcards, and quizzes cover the entire document.
+    """
+    try:
+        collection = get_collection(session_id)
+        results = collection.get(include=["documents", "metadatas"])
+        docs = results.get("documents") or []
+        metas = results.get("metadatas") or []
+
+        if not docs:
+            return ""
+
+        # Pair each chunk with its page number and sort in reading order
+        chunks = []
+        for doc, meta in zip(docs, metas):
+            page = meta.get("page", 0) if isinstance(meta, dict) else 0
+            chunks.append((page, doc))
+        chunks.sort(key=lambda x: x[0])
+
+        # Sample evenly across the whole PDF if there are more chunks than max_chunks
+        if len(chunks) > max_chunks:
+            step = len(chunks) / max_chunks
+            selected = [chunks[int(i * step)] for i in range(max_chunks)]
+        else:
+            selected = chunks
+
+        return "\n\n".join(f"[Page {page}]: {text}" for page, text in selected)
+    except Exception:
+        # Fallback to vector search if anything goes wrong
+        matches = search_vector_store(query, top_k=15, session_id=session_id)
+        if not matches:
+            return ""
+        return "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+
+
+def generate_flashcards(session_id: str = "default", num_cards: int = 8) -> list[dict]:
+    """Generates front/back flashcards with page citations from across the indexed PDF."""
+    context = _get_session_context(session_id, "key concepts definitions terms facts", max_chunks=20)
+    if not context:
+        return []
+
+    prompt = f"""You are a study assistant. Based ONLY on the notes below, create {num_cards} concise study flashcards covering the most important concepts, definitions, and facts across the entire document.
+Return ONLY a valid JSON array of objects, with no extra text or markdown fences.
+Each object must have exactly these keys:
+- "front": a clear question or term
+- "back": a concise, accurate answer
+- "page": the source page number (integer)
+
+--- NOTES ---
+{context}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
+
+
+def generate_summary(session_id: str = "default") -> str:
+    """Generates a structured Markdown study summary / cheat sheet covering the entire PDF."""
+    context = _get_session_context(session_id, "summary introduction conclusion main topics", max_chunks=28)
+    if not context:
+        return "No indexed PDF content found. Please upload a PDF first."
+
+    prompt = f"""You are a study assistant. Using ONLY the notes below, write a clean, well-structured Markdown cheat sheet / summary covering ALL major sections and topics represented across the document.
+Organize it with:
+- **Overview** (2-3 sentences)
+- **Key Concepts & Definitions** (bullet points)
+- **Important Takeaways** (bullet points)
+Always cite page numbers like [Page 3] inline where relevant.
+
+--- NOTES ---
+{context}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+    )
+    return response.text
+
+
+def generate_quiz(session_id: str = "default", num_questions: int = 5) -> list[dict]:
+    """Generates multiple-choice quiz questions with explanations and page citations."""
+    context = _get_session_context(session_id, "concepts facts definitions principles examples", max_chunks=20)
+    if not context:
+        return []
+
+    prompt = f"""You are a study assistant. Based ONLY on the notes below, create {num_questions} multiple-choice quiz questions spanning the document.
+Return ONLY a valid JSON array of objects, with no extra text or markdown fences.
+Each object must have exactly these keys:
+- "question": the question text
+- "options": an array of 4 concise answer choices
+- "correct_index": the 0-based index (0, 1, 2, or 3) of the correct option
+- "explanation": a brief explanation citing the page like [Page 3]
+- "page": the source page number (integer)
+
+--- NOTES ---
+{context}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
+
+def evaluate_teach_back(
+    topic: str,
+    user_explanation: str,
+    session_id: str = "default",
+) -> dict:
+    """
+    Grades a student's own explanation of a topic against the indexed PDF notes
+    (Feynman Technique). Returns structured feedback with score, strengths,
+    missing details, and page citations.
+    """
+    matches = search_vector_store(f"{topic} {user_explanation}", top_k=8, session_id=session_id)
+    if not matches:
+        return {
+            "score": 0,
+            "verdict": "No indexed PDF content found. Please upload a PDF first.",
+            "got_right": [],
+            "missed_or_wrong": [],
+            "key_detail_to_memorize": "",
+            "pages_referenced": [],
+        }
+
+    context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+
+    prompt = f"""You are a strict but encouraging professor using the Feynman Technique ("Teach Me Back").
+A student is trying to explain the topic "{topic}" in their own words.
+Compare the student's explanation ONLY against the provided PDF notes below.
+
+Return ONLY a valid JSON object with no extra text or markdown fences, using these exact keys:
+- "score": integer from 1 to 10 based on accuracy and completeness relative to the notes
+- "verdict": a short 1-sentence summary of how well they explained it
+- "got_right": array of 1-4 concise strings describing what they explained accurately (include [Page X])
+- "missed_or_wrong": array of 1-4 concise strings describing important points they missed or got wrong (include [Page X])
+- "key_detail_to_memorize": one crisp, high-yield sentence or fact from the notes they should memorize
+- "pages_referenced": array of unique integer page numbers used
+
+--- PDF NOTES ---
+{context}
+
+--- STUDENT'S EXPLANATION ---
+{user_explanation}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
 
 # This block only runs when you execute this file directly (python src\rag.py)
 if __name__ == "__main__":

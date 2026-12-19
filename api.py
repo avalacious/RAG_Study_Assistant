@@ -5,14 +5,20 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-# Add the 'src' folder to Python's path so we can import your existing modules directly
+# Add the 'src' folder to Python's path FIRST
 sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
 
+# Now import from src/
 from ingest import load_pdf_pages
 from chunker import chunk_pages
 from embedder import build_vector_store
-from rag import ask_study_assistant
-
+from rag import (
+    ask_study_assistant,
+    generate_flashcards,
+    generate_summary,
+    generate_quiz,
+    evaluate_teach_back,
+)
 # 1. Initialize the FastAPI app
 app = FastAPI(title="Hybrid RAG Study Assistant API")
 
@@ -92,3 +98,71 @@ def ask_question(request: QuestionRequest):
         "question": request.question,
         "answer": answer
     }
+
+class StudyToolRequest(BaseModel):
+    session_id: str = "default"
+    count: int = 8
+
+
+@app.post("/flashcards")
+@app.post("/api/flashcards")
+def flashcards_endpoint(request: StudyToolRequest):
+    """Generates interactive flashcards from the indexed PDF."""
+    try:
+        cards = generate_flashcards(session_id=request.session_id, num_cards=request.count)
+        if not cards:
+            raise HTTPException(status_code=404, detail="No indexed PDF found for this session.")
+        return {"flashcards": cards}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate flashcards: {str(e)}")
+
+
+@app.post("/summary")
+@app.post("/api/summary")
+def summary_endpoint(request: StudyToolRequest):
+    """Generates a structured Markdown cheat sheet from the indexed PDF."""
+    try:
+        summary = generate_summary(session_id=request.session_id)
+        return {"summary": summary}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate summary: {str(e)}")
+
+
+@app.post("/quiz")
+@app.post("/api/quiz")
+def quiz_endpoint(request: StudyToolRequest):
+    """Generates a multiple-choice practice quiz from the indexed PDF."""
+    try:
+        questions = generate_quiz(session_id=request.session_id, num_questions=min(request.count, 10))
+        if not questions:
+            raise HTTPException(status_code=404, detail="No indexed PDF found for this session.")
+        return {"quiz": questions}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate quiz: {str(e)}")
+
+
+class TeachBackRequest(BaseModel):
+    topic: str
+    explanation: str
+    session_id: str = "default"
+
+
+@app.post("/teach-back")
+@app.post("/api/teach-back")
+def teach_back_endpoint(request: TeachBackRequest):
+    """Grades a student's own explanation of a topic against the indexed PDF."""
+    if not request.topic.strip() or not request.explanation.strip():
+        raise HTTPException(status_code=400, detail="Both topic and explanation are required.")
+    try:
+        result = evaluate_teach_back(
+            topic=request.topic.strip(),
+            user_explanation=request.explanation.strip(),
+            session_id=request.session_id,
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to evaluate explanation: {str(e)}")
