@@ -19,6 +19,7 @@ from rag import (
     generate_quiz,
     evaluate_teach_back,
     generate_weak_spot_quiz,
+    predict_exam_questions,
 )
 # 1. Initialize the FastAPI app
 app = FastAPI(title="Hybrid RAG Study Assistant API")
@@ -195,3 +196,26 @@ def weak_spot_quiz_endpoint(request: WeakSpotQuizRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate re-test quiz: {str(e)}")
+
+
+class ExamPredictorRequest(BaseModel):
+    session_id: str = "default"
+    syllabus_or_pyqs: str = ""
+
+
+@app.post("/exam-predictor")
+@app.post("/api/exam-predictor")
+def exam_predictor_endpoint(request: ExamPredictorRequest):
+    """Predicts 2/5/10-mark exam questions and builds a priority coverage checklist."""
+    try:
+        result = predict_exam_questions(
+            session_id=request.session_id,
+            syllabus_or_pyqs=request.syllabus_or_pyqs,
+        )
+        if not result.get("two_mark") and not result.get("coverage_checklist"):
+            raise HTTPException(status_code=404, detail="No indexed PDF found for this session.")
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to predict exam questions: {str(e)}")

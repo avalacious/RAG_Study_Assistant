@@ -261,6 +261,67 @@ Each object must have exactly these keys:
         config={"response_mime_type": "application/json"},
     )
     return json.loads(response.text)
+
+def predict_exam_questions(
+    session_id: str = "default",
+    syllabus_or_pyqs: str = "",
+) -> dict:
+    """
+    Analyzes the entire indexed PDF (plus optional syllabus or past-year questions)
+    to predict likely 2-mark, 5-mark, and 10-mark exam questions and produce a
+    priority coverage checklist by page.
+    """
+    context = _get_session_context(
+        session_id,
+        "important definitions concepts architecture diagrams comparisons exam",
+        max_chunks=28,
+    )
+    if not context:
+        return {
+            "two_mark": [],
+            "five_mark": [],
+            "ten_mark": [],
+            "coverage_checklist": [],
+        }
+
+    pyq_block = (
+        f"\n--- OPTIONAL SYLLABUS / PAST-YEAR QUESTIONS ---\n{syllabus_or_pyqs.strip()}\n"
+        if syllabus_or_pyqs.strip()
+        else "\n(No syllabus or past-year questions provided; infer exam weight from concept density in the PDF notes.)\n"
+    )
+
+    prompt = f"""You are a university exam paper setter analyzing a student's lecture notes.
+Using ONLY the PDF notes below (and prioritizing any topics matched in the optional syllabus/past-year questions), predict the most likely exam questions and rank which pages matter most.
+
+Return ONLY a valid JSON object with no extra text or markdown fences, using these exact keys:
+- "two_mark": array of 4 objects, each with:
+  - "question": short definition/recall question
+  - "key_point": 1-sentence model answer hint
+  - "page": integer page number
+- "five_mark": array of 3 objects, each with:
+  - "question": explain/compare/how-it-works question
+  - "key_point": concise bullet-worthy hint of points to cover
+  - "page": integer page number
+- "ten_mark": array of 2 objects, each with:
+  - "question": comprehensive long-answer/architecture question
+  - "key_point": brief outline of sections required for full marks
+  - "page": integer page number
+- "coverage_checklist": array of 5-8 objects representing major topics across the PDF, each with:
+  - "topic": concise topic name
+  - "pages": string like "Pages 1-3" or "Page 13"
+  - "priority": exactly one of "High", "Medium", or "Low"
+  - "reason": 1 short sentence explaining why (e.g., core concept, repeated in syllabus, or minor background)
+
+--- PDF NOTES ---
+{context}
+{pyq_block}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
 # This block only runs when you execute this file directly (python src\rag.py)
 if __name__ == "__main__":
     test_question = "What are the characteristics of data and the different types of data?"
