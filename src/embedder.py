@@ -1,85 +1,70 @@
-import chromadb  # Local vector database to store and search embeddings
-from sentence_transformers import SentenceTransformer  # Model that turns text into vectors
+import os
+import chromadb
+from google import genai
+from google.genai import types
+from dotenv import load_dotenv
 
-# Load the free embedding model once (the first run will download ~90MB and cache it)
-model = SentenceTransformer("all-MiniLM-L6-v2")
+load_dotenv()
+
+# Initialize Gemini client (automatically reads GEMINI_API_KEY from .env / Vercel env vars)
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+# Use /tmp on Vercel (serverless filesystem is read-only elsewhere), local folder on your PC
+CHROMA_PATH = "/tmp/chroma_db" if os.getenv("VERCEL") else "chroma_db"
+chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
 
 
-def build_vector_store(chunks: list[dict], db_path: str = "chroma_db", collection_name: str = "study_notes"):
-    """
-    Converts each text chunk into an embedding vector and saves it into ChromaDB
-    along with its page number metadata.
-    """
-    # Create (or reconnect to) a local ChromaDB database folder on your laptop
-    client = chromadb.PersistentClient(path=db_path)
-
-    # Create a collection (like a table in SQL), or grab it if it already exists
-    collection = client.get_or_create_collection(name=collection_name)
-
-    # Extract just the text strings from our list of chunk dictionaries
-    texts = [chunk["text"] for chunk in chunks]
-
-    # Turn every chunk's text into a list of numbers (embedding vector)
-    print(f"Creating embeddings for {len(texts)} chunks...")
-    embeddings = model.encode(texts, show_progress_bar=True).tolist()
-
-    # Prepare unique string IDs and metadata (page numbers) for ChromaDB
-    ids = [str(chunk["chunk_id"]) for chunk in chunks]
-    metadatas = [{"page": chunk["page"]} for chunk in chunks]
-
-    # Store (or update) all chunks, embeddings, and page numbers inside ChromaDB
-    collection.upsert(
-        ids=ids,
-        embeddings=embeddings,
-        documents=texts,
-        metadatas=metadatas
+def get_embedding(text: str) -> list[float]:
+    """Generate a 768-dimensional embedding using Gemini Embedding 2."""
+    response = client.models.embed_content(
+        model="gemini-embedding-2",
+        contents=text,
+        config=types.EmbedContentConfig(output_dimensionality=768),
     )
+    return response.embeddings[0].values
 
-    print(f"Successfully stored {collection.count()} chunks in '{db_path}'!")
+
+def get_collection(session_id: str = "default"):
+    """Return an isolated ChromaDB collection for a specific user session."""
+    safe_id = "".join(c for c in session_id if c.isalnum() or c in ("-", "_")) or "default"
+    return chroma_client.get_or_create_collection(name=f"study_{safe_id}")
+
+
+def build_vector_store(chunks: list[dict], session_id: str = "default"):
+    """Embed and store PDF chunks inside the user's isolated ChromaDB collection."""
+    collection = get_collection(session_id)
+
+    # Clear previous chunks for this user so only the newly uploaded PDF is searched
+    existing = collection.get()
+    if existing["ids"]:
+        collection.delete(ids=existing["ids"])
+
+    ids = [f"chunk_{i}" for i in range(len(chunks))]
+    documents = [chunk["text"] for chunk in chunks]
+    metadatas = [{"page": chunk["page"]} for chunk in chunks]
+    embeddings = [get_embedding(text) for text in documents]
+
+    collection.add(
+        ids=ids,
+        documents=documents,
+        metadatas=metadatas,
+        embeddings=embeddings,
+    )
     return collection
 
 
-def search_similar_chunks(query: str, db_path: str = "chroma_db", collection_name: str = "study_notes", top_k: int = 3):
-    """
-    Converts the user's question into an embedding and finds the top_k most
-    meaningfully similar chunks from ChromaDB.
-    """
-    # Reconnect to the saved ChromaDB database
-    client = chromadb.PersistentClient(path=db_path)
-    collection = client.get_collection(name=collection_name)
+def search_vector_store(query: str, top_k: int = 5, session_id: str = "default") -> list[dict]:
+    """Find the most relevant chunks for a user's question."""
+    collection = get_collection(session_id)
+    query_embedding = get_embedding(query)
 
-    # Turn the user's question into a vector using the SAME embedding model
-    query_embedding = model.encode([query]).tolist()
-
-    # Search ChromaDB for the closest matching chunks
     results = collection.query(
-        query_embeddings=query_embedding,
-        n_results=top_k
+        query_embeddings=[query_embedding],
+        n_results=top_k,
     )
 
-    return results
-
-
-# This block only runs when you execute this file directly (python src\embedder.py)
-if __name__ == "__main__":
-    from ingest import load_pdf_pages
-    from chunker import chunk_pages
-
-    pdf_file = "data/DATA ENGINEERING ppt.pdf"
-    pages = load_pdf_pages(pdf_file)
-    chunks = chunk_pages(pages, chunk_size=500, overlap=100)
-
-    # Step 1: Build and save the vector database
-    build_vector_store(chunks)
-
-    # Step 2: Test semantic search with a sample question
-    test_question = "What are the characteristics of data?"
-    print(f"\n--- Testing Search: '{test_question}' ---")
-    results = search_similar_chunks(test_question, top_k=2)
-
-    # Print the top 2 matching chunks along with their page numbers
-    for i in range(len(results["documents"][0])):
-        page_num = results["metadatas"][0][i]["page"]
-        chunk_text = results["documents"][0][i]
-        print(f"\nMatch {i + 1} (Page {page_num}):")
-        print(chunk_text)
+    matches = []
+    if results["documents"] and results["documents"][0]:
+        for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+            matches.append({"text": doc, "page": meta["page"]})
+    return matches

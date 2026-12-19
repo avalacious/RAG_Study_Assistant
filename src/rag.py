@@ -1,7 +1,7 @@
 import os
 from dotenv import load_dotenv  # Reads GEMINI_API_KEY from your .env file
 from google import genai  # Official Google GenAI SDK
-from embedder import search_similar_chunks  # Reuses your ChromaDB search function
+from embedder import search_vector_store  # Reuses your Gemini-embedding ChromaDB search
 
 # 1. Load environment variables from the .env file in the project root
 load_dotenv()
@@ -10,24 +10,19 @@ load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 
-def ask_study_assistant(question: str, top_k: int = 3) -> str:
+def ask_study_assistant(question: str, top_k: int = 5, session_id: str = "default") -> str:
     """
     Retrieves the top_k most relevant PDF chunks from ChromaDB and asks
     Gemini to generate a clear, cited answer based only on those chunks.
     """
-    # Step A: Search ChromaDB for the most relevant slides
-    results = search_similar_chunks(question, top_k=top_k)
+    # Step A: Search ChromaDB for the most relevant slides in this user's session
+    matches = search_vector_store(question, top_k=top_k, session_id=session_id)
 
-    # Extract the chunk texts and their page numbers
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
+    if not matches:
+        return "I could not find any indexed PDF content for this session. Please upload a PDF first."
 
     # Step B: Format the retrieved chunks into a clean context block with page numbers
-    context_parts = []
-    for doc, meta in zip(documents, metadatas):
-        page_num = meta["page"]
-        context_parts.append(f"[Page {page_num}]: {doc}")
-
+    context_parts = [f"[Page {m['page']}]: {m['text']}" for m in matches]
     context = "\n\n".join(context_parts)
 
     # Step C: Build a strict prompt so the AI only answers from your PDF and cites pages
@@ -58,5 +53,5 @@ if __name__ == "__main__":
     print(f"Question: {test_question}\n")
     print("Thinking...\n")
 
-    answer = ask_study_assistant(test_question, top_k=3)
+    answer = ask_study_assistant(test_question, top_k=5)
     print(answer)
