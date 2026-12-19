@@ -209,6 +209,58 @@ Return ONLY a valid JSON object with no extra text or markdown fences, using the
     )
     return json.loads(response.text)
 
+
+def generate_weak_spot_quiz(
+    weak_topics: list[str],
+    session_id: str = "default",
+    num_questions: int = 5,
+) -> list[dict]:
+    """
+    Generates a targeted multiple-choice mini-quiz focused ONLY on the
+    topics the student previously struggled with (from Quiz or Teach Me Back).
+    """
+    if not weak_topics:
+        return []
+
+    # Retrieve targeted chunks for each weak topic
+    seen_texts = set()
+    context_parts = []
+    for topic in weak_topics[:6]:
+        matches = search_vector_store(topic, top_k=3, session_id=session_id)
+        for m in matches:
+            key = (m["page"], m["text"][:80])
+            if key not in seen_texts:
+                seen_texts.add(key)
+                context_parts.append(f"[Page {m['page']}]: {m['text']}")
+
+    if not context_parts:
+        return []
+
+    context = "\n\n".join(context_parts)
+    topics_list = ", ".join(weak_topics)
+
+    prompt = f"""You are a study assistant creating a targeted RE-TEST mini-quiz.
+The student previously struggled with these specific topics: {topics_list}.
+
+Using ONLY the PDF notes below, generate {num_questions} multiple-choice questions designed specifically to test and reinforce those weak spots.
+Return ONLY a valid JSON array of objects, with no extra text or markdown fences.
+Each object must have exactly these keys:
+- "topic": the specific weak topic being tested
+- "question": the question text
+- "options": an array of 4 concise answer choices
+- "correct_index": the 0-based index (0, 1, 2, or 3) of the correct option
+- "explanation": a brief explanation citing the page like [Page 3]
+- "page": the source page number (integer)
+
+--- NOTES ---
+{context}"""
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
 # This block only runs when you execute this file directly (python src\rag.py)
 if __name__ == "__main__":
     test_question = "What are the characteristics of data and the different types of data?"

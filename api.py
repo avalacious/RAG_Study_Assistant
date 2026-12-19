@@ -18,6 +18,7 @@ from rag import (
     generate_summary,
     generate_quiz,
     evaluate_teach_back,
+    generate_weak_spot_quiz,
 )
 # 1. Initialize the FastAPI app
 app = FastAPI(title="Hybrid RAG Study Assistant API")
@@ -166,3 +167,31 @@ def teach_back_endpoint(request: TeachBackRequest):
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to evaluate explanation: {str(e)}")
+
+
+class WeakSpotQuizRequest(BaseModel):
+    weak_topics: list[str]
+    session_id: str = "default"
+    count: int = 5
+
+
+@app.post("/weak-spot-quiz")
+@app.post("/api/weak-spot-quiz")
+def weak_spot_quiz_endpoint(request: WeakSpotQuizRequest):
+    """Generates a targeted mini-quiz only from the student's weak topics."""
+    cleaned = [t.strip() for t in request.weak_topics if t.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Provide at least one weak topic.")
+    try:
+        questions = generate_weak_spot_quiz(
+            weak_topics=cleaned,
+            session_id=request.session_id,
+            num_questions=min(max(request.count, 1), 10),
+        )
+        if not questions:
+            raise HTTPException(status_code=404, detail="No matching PDF content found for those topics.")
+        return {"quiz": questions}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate re-test quiz: {str(e)}")
