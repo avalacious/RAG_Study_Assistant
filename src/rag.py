@@ -1,7 +1,10 @@
 import json
 import os
+import re
+import time
 from dotenv import load_dotenv  # Reads GEMINI_API_KEY from your .env file
 from google import genai  # Official Google GenAI SDK
+from google.genai.errors import APIError
 from embedder import get_collection, search_vector_store  # Reuses your Gemini-embedding ChromaDB setup
 
 # 1. Load environment variables from the .env file in the project root
@@ -10,25 +13,65 @@ load_dotenv()
 # 2. Initialize the Gemini client (automatically picks up GEMINI_API_KEY)
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
+# Fallback models in case the primary model returns 503 (high demand) or 429 (rate limit)
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-flash-latest",
+]
+
+
+def _parse_json(text: str):
+    """Safely strips optional markdown code fences before calling json.loads."""
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def _generate_with_fallback(prompt: str, json_mode: bool = True):
+    """
+    Calls Gemini with automatic retry and model fallback when a 503
+    (temporary high demand) or 429 error occurs.
+    """
+    config = {"response_mime_type": "application/json"} if json_mode else None
+    last_error = None
+
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(2):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+            except APIError as e:
+                last_error = e
+                code = getattr(e, "code", None)
+                if code in (503, 429):
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                raise
+
+    raise last_error
+
 
 def ask_study_assistant(question: str, top_k: int = 5, session_id: str = "default") -> str:
     """
     Retrieves the top_k most relevant PDF chunks from ChromaDB and asks
     Gemini to generate a clear, cited answer based only on those chunks.
     """
-    # Step A: Search ChromaDB for the most relevant slides in this user's session
     matches = search_vector_store(question, top_k=top_k, session_id=session_id)
 
     if not matches:
         return "I could not find any indexed PDF content for this session. Please upload a PDF first."
 
-    # Step B: Format the retrieved chunks into a clean context block with page numbers
     context_parts = [f"[Page {m['page']}]: {m['text']}" for m in matches]
     context = "\n\n".join(context_parts)
 
-    # Step C: Build a strict prompt so the AI only answers from your PDF and cites pages
     prompt = f"""You are a helpful study assistant. Answer the student's question using ONLY the provided notes below.
-Always cite the page number(s) in brackets like [Page 3] whenever you state a fact from the notes.
+Always cite the page number(s) in separate brackets like [Page 3] (never bolded) whenever you state a fact from the notes.
 If the answer is not in the notes, say "I could not find the answer in the provided PDF."
 
 --- NOTES ---
@@ -39,12 +82,7 @@ If the answer is not in the notes, say "I could not find the answer in the provi
 
 --- ANSWER ---"""
 
-    # Step D: Call the Gemini API to generate the final cited answer
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
-
+    response = _generate_with_fallback(prompt, json_mode=False)
     return response.text
 
 
@@ -55,7 +93,7 @@ def _get_session_context(
 ) -> str:
     """
     Pulls chunks spread evenly across ALL pages of the user's indexed PDF
-    so summaries, flashcards, and quizzes cover the entire document.
+    so summaries, flashcards, and quizzes cover the entire document (including the last page).
     """
     try:
         collection = get_collection(session_id)
@@ -66,23 +104,21 @@ def _get_session_context(
         if not docs:
             return ""
 
-        # Pair each chunk with its page number and sort in reading order
         chunks = []
         for doc, meta in zip(docs, metas):
             page = meta.get("page", 0) if isinstance(meta, dict) else 0
             chunks.append((page, doc))
         chunks.sort(key=lambda x: x[0])
 
-        # Sample evenly across the whole PDF if there are more chunks than max_chunks
+        # Sample evenly across the whole PDF and always include the final chunk
         if len(chunks) > max_chunks:
-            step = len(chunks) / max_chunks
-            selected = [chunks[int(i * step)] for i in range(max_chunks)]
+            step = (len(chunks) - 1) / max(max_chunks - 1, 1)
+            selected = [chunks[round(i * step)] for i in range(max_chunks)]
         else:
             selected = chunks
 
         return "\n\n".join(f"[Page {page}]: {text}" for page, text in selected)
     except Exception:
-        # Fallback to vector search if anything goes wrong
         matches = search_vector_store(query, top_k=15, session_id=session_id)
         if not matches:
             return ""
@@ -105,12 +141,8 @@ Each object must have exactly these keys:
 --- NOTES ---
 {context}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    response = _generate_with_fallback(prompt, json_mode=True)
+    return _parse_json(response.text)
 
 
 def generate_summary(session_id: str = "default") -> str:
@@ -124,15 +156,12 @@ Organize it with:
 - **Overview** (2-3 sentences)
 - **Key Concepts & Definitions** (bullet points)
 - **Important Takeaways** (bullet points)
-Always cite page numbers like [Page 3] inline where relevant.
+Always cite page numbers in separate brackets like [Page 3] (never bolded) inline where relevant.
 
 --- NOTES ---
 {context}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
+    response = _generate_with_fallback(prompt, json_mode=False)
     return response.text
 
 
@@ -154,12 +183,9 @@ Each object must have exactly these keys:
 --- NOTES ---
 {context}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    response = _generate_with_fallback(prompt, json_mode=True)
+    return _parse_json(response.text)
+
 
 def evaluate_teach_back(
     topic: str,
@@ -168,10 +194,9 @@ def evaluate_teach_back(
 ) -> dict:
     """
     Grades a student's own explanation of a topic against the indexed PDF notes
-    (Feynman Technique). Returns structured feedback with score, strengths,
-    missing details, and page citations.
+    (Feynman Technique). Strictly checks topical relevance first.
     """
-    matches = search_vector_store(f"{topic} {user_explanation}", top_k=8, session_id=session_id)
+    matches = search_vector_store(topic, top_k=8, session_id=session_id)
     if not matches:
         return {
             "score": 0,
@@ -184,16 +209,22 @@ def evaluate_teach_back(
 
     context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
 
-    prompt = f"""You are a strict but encouraging professor using the Feynman Technique ("Teach Me Back").
-A student is trying to explain the topic "{topic}" in their own words.
+    prompt = f"""You are a STRICT professor grading a student using the Feynman Technique ("Teach Me Back").
+The assigned topic is: "{topic}".
 Compare the student's explanation ONLY against the provided PDF notes below.
 
+STRICT GRADING RULES:
+1. FIRST check if the student is actually explaining "{topic}".
+2. If the explanation is about a DIFFERENT topic, unrelated, or completely misses "{topic}", give a score of 0 out of 10—even if the unrelated facts they wrote are true!
+3. Do NOT give credit for accurate statements about unrelated topics under "got_right"; leave "got_right" empty or state that it was off-topic.
+4. Only award 7-10/10 when the student accurately covers the core concepts of "{topic}" from the notes.
+
 Return ONLY a valid JSON object with no extra text or markdown fences, using these exact keys:
-- "score": integer from 1 to 10 based on accuracy and completeness relative to the notes
-- "verdict": a short 1-sentence summary of how well they explained it
-- "got_right": array of 1-4 concise strings describing what they explained accurately (include [Page X])
-- "missed_or_wrong": array of 1-4 concise strings describing important points they missed or got wrong (include [Page X])
-- "key_detail_to_memorize": one crisp, high-yield sentence or fact from the notes they should memorize
+- "score": integer from 0 to 10 (strictly following the rules above; 0 for completely off-topic)
+- "verdict": a short 1-sentence summary of how well they explained "{topic}"
+- "got_right": array of concise strings describing what they got right about "{topic}" (include [Page X]); empty array if off-topic
+- "missed_or_wrong": array of 1-4 concise strings describing important points of "{topic}" they missed or got wrong (include [Page X])
+- "key_detail_to_memorize": one crisp, high-yield sentence or fact about "{topic}" from the notes they should memorize
 - "pages_referenced": array of unique integer page numbers used
 
 --- PDF NOTES ---
@@ -202,12 +233,16 @@ Return ONLY a valid JSON object with no extra text or markdown fences, using the
 --- STUDENT'S EXPLANATION ---
 {user_explanation}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    response = _generate_with_fallback(prompt, json_mode=True)
+    data = _parse_json(response.text)
+
+    try:
+        raw_score = int(round(float(data.get("score", 0))))
+        data["score"] = max(0, min(10, raw_score))
+    except (TypeError, ValueError):
+        data["score"] = 0
+
+    return data
 
 
 def generate_weak_spot_quiz(
@@ -222,7 +257,6 @@ def generate_weak_spot_quiz(
     if not weak_topics:
         return []
 
-    # Retrieve targeted chunks for each weak topic
     seen_texts = set()
     context_parts = []
     for topic in weak_topics[:6]:
@@ -255,12 +289,9 @@ Each object must have exactly these keys:
 --- NOTES ---
 {context}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    response = _generate_with_fallback(prompt, json_mode=True)
+    return _parse_json(response.text)
+
 
 def predict_exam_questions(
     session_id: str = "default",
@@ -316,12 +347,8 @@ Return ONLY a valid JSON object with no extra text or markdown fences, using the
 {context}
 {pyq_block}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    response = _generate_with_fallback(prompt, json_mode=True)
+    return _parse_json(response.text)
 
 
 def generate_mind_map(session_id: str = "default", focus_topic: str = "") -> dict:
@@ -372,30 +399,102 @@ Return ONLY a valid JSON object with no extra text or markdown fences, using the
 --- PDF NOTES ---
 {context}"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    response = _generate_with_fallback(prompt, json_mode=True)
+    data = _parse_json(response.text)
+
+    if isinstance(data.get("mermaid_code"), str):
+        code = data["mermaid_code"].strip()
+        code = re.sub(r"^```(?:mermaid)?\s*", "", code)
+        code = re.sub(r"\s*```$", "", code)
+        data["mermaid_code"] = code
+
+    return data
+
 
 def ask_study_assistant_with_mode(
     question: str,
     mode: str = "normal",
     top_k: int = 8,
     session_id: str = "default",
+    history: list[dict] | None = None,
 ) -> str:
     """
-    Answers a student's question using the indexed PDF in one of three modes:
-    - "normal": balanced cited answer
-    - "eli10": simple analogy & plain-English explanation
-    - "exam": formal, structured, point-wise answer written for full university marks
+    Answers a student's question using the indexed PDF + recent chat history
+    so follow-ups like "now do the same in exam answer mode" work naturally.
     """
-    matches = search_vector_store(question, top_k=top_k, session_id=session_id)
-    if not matches:
-        return "I could not find any indexed PDF content for this session. Please upload a PDF first."
+    history = history or []
 
-    context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+    last_user_msg = next(
+        (m.get("content", "") for m in reversed(history) if m.get("role") == "user"),
+        "",
+    )
+    q_lower = question.lower()
+    is_followup = len(question.split()) <= 20 and any(
+        kw in q_lower
+        for kw in (
+            "same",
+            "that",
+            "it",
+            "this",
+            "more",
+            "again",
+            "above",
+            "those",
+            "them",
+            "mode",
+            "previous",
+            "expand",
+            "point",
+            "explain",
+            "rewrite",
+            "simpler",
+            "shorter",
+        )
+    )
+    search_query = f"{last_user_msg} {question}".strip() if is_followup and last_user_msg else question
+    sq_lower = search_query.lower()
+
+    is_broad = any(
+        kw in sq_lower
+        for kw in (
+            "all definitions",
+            "most important definitions",
+            "definitions",
+            "define all",
+            "list the",
+            "summarize",
+            "summary",
+            "overview",
+            "main topics",
+            "topics",
+            "key concepts",
+            "important points",
+            "cheat sheet",
+            "everything",
+            "syllabus",
+            "chapter",
+            "exam-style questions",
+        )
+    )
+
+    if is_broad:
+        context = _get_session_context(session_id, search_query, max_chunks=28)
+        if not context:
+            return "I could not find any indexed PDF content for this session. Please upload a PDF first."
+    else:
+        matches = search_vector_store(search_query, top_k=top_k, session_id=session_id)
+        if not matches:
+            return "I could not find any indexed PDF content for this session. Please upload a PDF first."
+        context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+
+    history_block = ""
+    if history:
+        recent = history[-6:]
+        formatted = "\n".join(
+            f"{'Student' if m.get('role') == 'user' else 'Assistant'}: {m.get('content', '')}"
+            for m in recent
+        )
+        history_block = f"\n--- RECENT CONVERSATION ---\n{formatted}\n"
 
     mode_key = (mode or "normal").strip().lower()
     if mode_key == "eli10":
@@ -403,7 +502,7 @@ def ask_study_assistant_with_mode(
 - Use super simple everyday language (no scary jargon without explaining it).
 - Include ONE fun, relatable real-world analogy.
 - Keep it short, clear, and engaging.
-- Still cite the source page number(s) like [Page 3] for facts from the notes."""
+- Still cite the source page number(s) in separate brackets like [Page 3] (never bolded) for facts from the notes."""
     elif mode_key == "exam":
         style_instruction = """Write a formal, high-scoring university exam answer (5 to 10 mark style).
 Structure it cleanly in Markdown with:
@@ -411,29 +510,29 @@ Structure it cleanly in Markdown with:
 - **Key Points / Core Concepts** (numbered or bulleted, bold key terms)
 - **Working / Architecture / Example** (if present in the notes)
 - **Conclusion / Significance** (1-2 sentences)
-Cite the source page number(s) like [Page 3] inline."""
+Cite the source page number(s) in separate brackets like [Page 3] (never bolded) inline."""
     else:
         style_instruction = """Give a clear, balanced, accurate answer based on the notes.
-Always cite the page number(s) in brackets like [Page 3] whenever you state a fact."""
+If the student asks for a list of definitions, key concepts, or a summary, be comprehensive and cover all major topics from across every page shown in the notes (at least 8–12 items if available). Never stop at just one pair or example.
+Always cite the page number(s) in separate brackets like [Page 3] (never bolded) whenever you state a fact."""
 
     prompt = f"""You are a helpful study assistant. Answer the student's question using ONLY the provided notes below.
+Use the RECENT CONVERSATION to understand follow-up requests like "do the same", "explain that", or "in exam mode".
 {style_instruction}
 If the answer is not in the notes, say "I could not find the answer in the provided PDF."
 
 --- NOTES ---
 {context}
-
---- QUESTION ---
+{history_block}
+--- CURRENT QUESTION ---
 {question}
 
 --- ANSWER ---"""
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
+    response = _generate_with_fallback(prompt, json_mode=False)
     return response.text
-# This block only runs when you execute this file directly (python src\rag.py)
+
+
 if __name__ == "__main__":
     test_question = "What are the characteristics of data and the different types of data?"
     print(f"Question: {test_question}\n")

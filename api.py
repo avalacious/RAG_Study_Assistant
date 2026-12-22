@@ -24,6 +24,7 @@ from rag import (
     predict_exam_questions,
     generate_mind_map,
 )
+
 # 1. Initialize the FastAPI app
 app = FastAPI(title="Hybrid RAG Study Assistant API")
 
@@ -39,6 +40,10 @@ app.add_middleware(
 # Use /tmp on Vercel (the only writable directory in serverless functions), local 'data' on PC
 UPLOAD_DIR = "/tmp/data" if os.getenv("VERCEL") else "data"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+def _safe_session_id(session_id: str) -> str:
+    return "".join(c for c in session_id if c.isalnum() or c in ("-", "_")) or "default"
 
 
 # Define the expected JSON shape for the /api/ask endpoint
@@ -64,11 +69,13 @@ async def upload_pdf(
     """
     Receives a PDF upload, extracts text, chunks it, and updates ChromaDB for that user session.
     """
-    if not file.filename.endswith(".pdf"):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are allowed.")
 
+    safe_id = _safe_session_id(session_id)
+
     # Save the uploaded PDF into the writable upload folder
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    file_path = os.path.join(UPLOAD_DIR, f"{safe_id}.pdf")
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
@@ -103,6 +110,7 @@ def ask_question(request: QuestionRequest):
         "question": request.question,
         "answer": answer
     }
+
 
 class StudyToolRequest(BaseModel):
     session_id: str = "default"
@@ -223,6 +231,7 @@ def exam_predictor_endpoint(request: ExamPredictorRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to predict exam questions: {str(e)}")
 
+
 class MindMapRequest(BaseModel):
     session_id: str = "default"
     focus_topic: str = ""
@@ -251,12 +260,13 @@ class AskModeRequest(BaseModel):
     mode: str = "normal"  # "normal", "eli10", or "exam"
     top_k: int = 8
     session_id: str = "default"
+    history: list[dict] = []
 
 
 @app.post("/ask-mode")
 @app.post("/api/ask-mode")
 def ask_mode_endpoint(request: AskModeRequest):
-    """Answers a question in 'normal', 'eli10', or 'exam' mode with page citations."""
+    """Answers a question in 'normal', 'eli10', or 'exam' mode with page citations and chat memory."""
     if not request.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
     try:
@@ -265,11 +275,11 @@ def ask_mode_endpoint(request: AskModeRequest):
             mode=request.mode,
             top_k=min(max(request.top_k, 1), 20),
             session_id=request.session_id,
+            history=request.history,
         )
         return {"answer": answer, "mode": request.mode}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate answer: {str(e)}")
-
 
 
 @app.get("/pdf/{session_id}")
@@ -279,11 +289,9 @@ def get_session_pdf(session_id: str):
     Serves the uploaded PDF file for a given session so the frontend
     can open it in a side-by-side viewer and jump straight to #page=N.
     """
-    safe_id = "".join(c for c in session_id if c.isalnum() or c in ("-", "_")) or "default"
-    upload_dir = "/tmp/uploads" if os.getenv("VERCEL") else "uploads"
+    safe_id = _safe_session_id(session_id)
 
-    # Look for a PDF saved for this session (e.g. session_id.pdf or inside a session folder)
-    direct_path = os.path.join(upload_dir, f"{safe_id}.pdf")
+    direct_path = os.path.join(UPLOAD_DIR, f"{safe_id}.pdf")
     if os.path.exists(direct_path):
         return FileResponse(
             direct_path,
@@ -291,12 +299,12 @@ def get_session_pdf(session_id: str):
             headers={"Content-Disposition": "inline"},
         )
 
-    # Fallback: check if a file in upload_dir matches the session prefix
-    if os.path.isdir(upload_dir):
-        for fname in os.listdir(upload_dir):
+    # Fallback: check if a file in UPLOAD_DIR matches the session prefix
+    if os.path.isdir(UPLOAD_DIR):
+        for fname in os.listdir(UPLOAD_DIR):
             if fname.lower().endswith(".pdf") and safe_id in fname:
                 return FileResponse(
-                    os.path.join(upload_dir, fname),
+                    os.path.join(UPLOAD_DIR, fname),
                     media_type="application/pdf",
                     headers={"Content-Disposition": "inline"},
                 )
