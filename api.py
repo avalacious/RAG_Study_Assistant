@@ -7,7 +7,8 @@ from pydantic import BaseModel
 from fastapi.responses import FileResponse
 
 # Add the 'src' folder to Python's path FIRST
-sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.join(BASE_DIR, "src"))
 
 # Now import from src/
 from ingest import load_pdf_pages
@@ -37,13 +38,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Use /tmp on Vercel (the only writable directory in serverless functions), local 'data' on PC
-UPLOAD_DIR = "/tmp/data" if os.getenv("VERCEL") else "data"
+# Use /tmp/data on Vercel (only writable dir in serverless), absolute 'data/' folder locally
+UPLOAD_DIR = "/tmp/data" if os.getenv("VERCEL") else os.path.join(BASE_DIR, "data")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 def _safe_session_id(session_id: str) -> str:
     return "".join(c for c in session_id if c.isalnum() or c in ("-", "_")) or "default"
+
+
+def _find_session_pdf(safe_id: str) -> str | None:
+    """Finds the saved PDF for a session on disk."""
+    direct_path = os.path.join(UPLOAD_DIR, f"{safe_id}.pdf")
+    if os.path.exists(direct_path):
+        return direct_path
+
+    # Fallback: check if any PDF in UPLOAD_DIR contains the session ID
+    if os.path.isdir(UPLOAD_DIR):
+        for fname in os.listdir(UPLOAD_DIR):
+            if fname.lower().endswith(".pdf") and safe_id in fname:
+                return os.path.join(UPLOAD_DIR, fname)
+
+    return None
 
 
 # Define the expected JSON shape for the /api/ask endpoint
@@ -67,14 +83,15 @@ async def upload_pdf(
     session_id: str = Form("default"),
 ):
     """
-    Receives a PDF upload, extracts text, chunks it, and updates ChromaDB for that user session.
+    Receives a PDF upload, saves it permanently to data/{session_id}.pdf,
+    extracts text, chunks it, and updates ChromaDB for that user session.
     """
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are allowed.")
 
     safe_id = _safe_session_id(session_id)
 
-    # Save the uploaded PDF into the writable upload folder
+    # Save the uploaded PDF permanently into the upload folder
     file_path = os.path.join(UPLOAD_DIR, f"{safe_id}.pdf")
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
@@ -88,7 +105,7 @@ async def upload_pdf(
         "filename": file.filename,
         "pages_extracted": len(pages),
         "chunks_created": len(chunks),
-        "message": "PDF processed and indexed successfully!"
+        "message": "PDF processed and indexed successfully!",
     }
 
 
@@ -108,7 +125,7 @@ def ask_question(request: QuestionRequest):
     )
     return {
         "question": request.question,
-        "answer": answer
+        "answer": answer,
     }
 
 
@@ -287,27 +304,17 @@ def ask_mode_endpoint(request: AskModeRequest):
 def get_session_pdf(session_id: str):
     """
     Serves the uploaded PDF file for a given session so the frontend
-    can open it in a side-by-side viewer and jump straight to #page=N.
+    can open it in Split Desk and jump straight to any page.
     """
     safe_id = _safe_session_id(session_id)
+    pdf_path = _find_session_pdf(safe_id)
 
-    direct_path = os.path.join(UPLOAD_DIR, f"{safe_id}.pdf")
-    if os.path.exists(direct_path):
+    if pdf_path:
         return FileResponse(
-            direct_path,
+            pdf_path,
             media_type="application/pdf",
             headers={"Content-Disposition": "inline"},
         )
-
-    # Fallback: check if a file in UPLOAD_DIR matches the session prefix
-    if os.path.isdir(UPLOAD_DIR):
-        for fname in os.listdir(UPLOAD_DIR):
-            if fname.lower().endswith(".pdf") and safe_id in fname:
-                return FileResponse(
-                    os.path.join(UPLOAD_DIR, fname),
-                    media_type="application/pdf",
-                    headers={"Content-Disposition": "inline"},
-                )
 
     raise HTTPException(status_code=404, detail="No PDF file found for this session.")
 

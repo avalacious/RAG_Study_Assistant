@@ -60,19 +60,22 @@ def _generate_with_fallback(prompt: str, json_mode: bool = True):
 def ask_study_assistant(question: str, top_k: int = 5, session_id: str = "default") -> str:
     """
     Retrieves the top_k most relevant PDF chunks from ChromaDB and asks
-    Gemini to generate a clear, cited answer based only on those chunks.
+    Gemini to generate a clear, hybrid answer combining the student's notes
+    (with [Page X] citations) and its own general knowledge.
     """
     matches = search_vector_store(question, top_k=top_k, session_id=session_id)
 
-    if not matches:
-        return "I could not find any indexed PDF content for this session. Please upload a PDF first."
+    if matches:
+        context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+    else:
+        context = "(No matching PDF notes found for this question.)"
 
-    context_parts = [f"[Page {m['page']}]: {m['text']}" for m in matches]
-    context = "\n\n".join(context_parts)
-
-    prompt = f"""You are a helpful study assistant. Answer the student's question using ONLY the provided notes below.
-Always cite the page number(s) in separate brackets like [Page 3] (never bolded) whenever you state a fact from the notes.
-If the answer is not in the notes, say "I could not find the answer in the provided PDF."
+    prompt = f"""You are StudyDesk, a knowledgeable AI study tutor.
+Answer the student's question by combining their uploaded PDF notes with your own general knowledge:
+- Use the PDF notes below as your primary anchor and cite page number(s) in separate brackets like [Page 3] (never bolded) whenever you reference a fact from them.
+- Do NOT restrict yourself only to the PDF. Freely add accurate general knowledge, clearer examples, practical tips, common mistakes, and deeper explanations so the student truly understands the topic.
+- If the answer is not in the notes, answer it fully using your own knowledge anyway—do NOT refuse or say "I could not find the answer in the provided PDF."
+- Do NOT start answers with "Based on the provided notes".
 
 --- NOTES ---
 {context}
@@ -420,7 +423,8 @@ def ask_study_assistant_with_mode(
 ) -> str:
     """
     Answers a student's question using the indexed PDF + recent chat history
-    so follow-ups like "now do the same in exam answer mode" work naturally.
+    + Gemini's own general knowledge so students get both cited note references
+    and deeper, helpful explanations.
     """
     history = history or []
 
@@ -479,13 +483,12 @@ def ask_study_assistant_with_mode(
 
     if is_broad:
         context = _get_session_context(session_id, search_query, max_chunks=28)
-        if not context:
-            return "I could not find any indexed PDF content for this session. Please upload a PDF first."
     else:
         matches = search_vector_store(search_query, top_k=top_k, session_id=session_id)
-        if not matches:
-            return "I could not find any indexed PDF content for this session. Please upload a PDF first."
-        context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches)
+        context = "\n\n".join(f"[Page {m['page']}]: {m['text']}" for m in matches) if matches else ""
+
+    if not context:
+        context = "(No matching PDF notes found for this question. Answer using your own general knowledge.)"
 
     history_block = ""
     if history:
@@ -501,25 +504,32 @@ def ask_study_assistant_with_mode(
         style_instruction = """Explain this as if you are teaching a curious 10-year-old.
 - Use super simple everyday language (no scary jargon without explaining it).
 - Include ONE fun, relatable real-world analogy.
-- Keep it short, clear, and engaging.
-- Still cite the source page number(s) in separate brackets like [Page 3] (never bolded) for facts from the notes."""
+- Anchor it to the student's notes with [Page X] citations where relevant, and freely use your own general knowledge to make the explanation click.
+- Keep it short, clear, and engaging."""
     elif mode_key == "exam":
         style_instruction = """Write a formal, high-scoring university exam answer (5 to 10 mark style).
 Structure it cleanly in Markdown with:
 - **Definition / Introduction** (1-2 crisp formal sentences)
 - **Key Points / Core Concepts** (numbered or bulleted, bold key terms)
-- **Working / Architecture / Example** (if present in the notes)
+- **Working / Architecture / Example** (from the notes and your own knowledge)
 - **Conclusion / Significance** (1-2 sentences)
-Cite the source page number(s) in separate brackets like [Page 3] (never bolded) inline."""
+Cite the source page number(s) in separate brackets like [Page 3] (never bolded) inline where facts come from the notes, and fill in any missing standard points examiners expect using your own knowledge."""
     else:
-        style_instruction = """Give a clear, balanced, accurate answer based on the notes.
-If the student asks for a list of definitions, key concepts, or a summary, be comprehensive and cover all major topics from across every page shown in the notes (at least 8–12 items if available). Never stop at just one pair or example.
-Always cite the page number(s) in separate brackets like [Page 3] (never bolded) whenever you state a fact."""
+        style_instruction = """Answer as a knowledgeable tutor.
+- Start with what the student's notes say and cite the exact page number(s) in separate brackets like [Page 3] (never bolded).
+- Then expand using your own general knowledge—add helpful context, extra examples, common mistakes, or related concepts that aren't in the notes so the student actually understands it deeply.
+- If the student asks for a list of definitions, key concepts, or a summary, be comprehensive and cover all major topics from across every page shown in the notes (at least 8–12 items if available)."""
 
-    prompt = f"""You are a helpful study assistant. Answer the student's question using ONLY the provided notes below.
+    prompt = f"""You are StudyDesk, an intelligent AI study tutor.
 Use the RECENT CONVERSATION to understand follow-up requests like "do the same", "explain that", or "in exam mode".
 {style_instruction}
-If the answer is not in the notes, say "I could not find the answer in the provided PDF."
+
+Rules:
+- Use the retrieved PDF notes below as your primary anchor and cite them inline as [Page X] (never bolded).
+- Do NOT restrict yourself to only the PDF. Freely add accurate general knowledge, better examples, practical tips, and deeper explanation where it helps the student learn.
+- If a fact comes from your own knowledge rather than the notes, just explain it naturally (no need to cite a page for it).
+- If the answer is not in the notes, answer it fully using your own knowledge—never refuse or say "I could not find the answer in the provided PDF."
+- Do NOT start answers with "Based on the provided notes".
 
 --- NOTES ---
 {context}

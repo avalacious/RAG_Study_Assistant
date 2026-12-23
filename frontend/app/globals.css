@@ -2,6 +2,34 @@
 @tailwind components;
 @tailwind utilities;
 
+.font-serif-display {
+  font-family: var(--font-serif), Georgia, serif;
+}
+/* Warm Lamp / Exam Night Mode */
+html.lamp-mode {
+  filter: invert(0.92) hue-rotate(180deg) sepia(0.18) brightness(0.96);
+  background: #1a1714;
+}
+
+html.lamp-mode img,
+html.lamp-mode svg,
+html.lamp-mode iframe {
+  filter: invert(1) hue-rotate(180deg);
+}
+
+/* 3D Flashcard Flip */
+.perspective-1000 {
+  perspective: 1000px;
+}
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+.backface-hidden {
+  backface-visibility: hidden;
+}
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
 :root {
   --background: #ffffff;
   --foreground: #171717;
@@ -23,5 +51,21 @@ body {
 @layer utilities {
   .text-balance {
     text-wrap: balance;
+  }
+}
+@media print {
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+  main {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    background-image: none !important;
+  }
+  body {
+    background: #ffffff !important;
   }
 }
