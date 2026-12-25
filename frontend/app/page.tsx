@@ -614,7 +614,7 @@ export default function Home() {
     setRetestQuiz([]);
     setRetestAnswers({});
     setLastPage(savedPage);
-    setViewerPage(session.indexedDoc ? savedPage : null);
+    setViewerPage(splitDesk && session.indexedDoc ? savedPage : null);
     setActiveTab("chat");
     setSidebarOpen(false);
   };
@@ -657,6 +657,8 @@ export default function Home() {
       const next = !prev;
       if (next && indexedDoc && viewerPage === null) {
         openCitation(lastPage || 1);
+      } else if (!next) {
+        setViewerPage(null);
       }
       return next;
     });
@@ -1501,7 +1503,10 @@ export default function Home() {
                   )}
                   <button
                     type="button"
-                    onClick={() => setSplitDesk(false)}
+                    onClick={() => {
+                      setSplitDesk(false);
+                      setViewerPage(null);
+                    }}
                     className="rounded p-1 text-[#707570] hover:bg-[#EEECE5]"
                     title="Exit Split Desk"
                   >
