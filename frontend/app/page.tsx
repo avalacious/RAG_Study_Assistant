@@ -5,6 +5,8 @@ import dynamic from "next/dynamic";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, AnimatePresence } from "framer-motion";
+import type { User } from "@supabase/supabase-js";
+import { supabase } from "../lib/supabase";
 import {
   ArrowUp,
   ArrowDown,
@@ -24,7 +26,6 @@ import {
   Target,
   FileCheck,
   GitBranch,
-  Sparkles,
   Search,
   Menu,
   Printer,
@@ -39,6 +40,10 @@ import {
   Layers,
   ChevronLeft,
   ChevronRight,
+  Flame,
+  LogIn,
+  LogOut,
+  User as UserIcon,
 } from "lucide-react";
 
 const PdfHighlightViewer = dynamic(() => import("./PdfHighlightViewer"), {
@@ -116,6 +121,13 @@ type StudySession = {
   lastPage?: number;
 };
 
+type StudyStats = {
+  streakCount: number;
+  focusMinutesToday: number;
+  totalFocusMinutes: number;
+  lastStudyDate: string | null; // YYYY-MM-DD
+};
+
 declare global {
   interface Window {
     mermaid?: {
@@ -130,6 +142,14 @@ const API_BASE_URL =
   (process.env.NODE_ENV === "development" ? "http://127.0.0.1:8000" : "");
 
 const SESSIONS_STORAGE_KEY = "rag_study_sessions_v1";
+const STATS_STORAGE_KEY = "rag_study_stats_v1";
+
+const DEFAULT_STATS: StudyStats = {
+  streakCount: 0,
+  focusMinutesToday: 0,
+  totalFocusMinutes: 0,
+  lastStudyDate: null,
+};
 
 const STARTER_PROMPTS = [
   { text: "Give me a clean summary of this chapter", dot: "bg-[#2F5D50]", tint: "hover:bg-[#F2F7F4] hover:border-[#B8D1C7]" },
@@ -221,6 +241,23 @@ function getConsistentColor(id: string): string {
     hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
   }
   return NOTEBOOK_COLORS[hash % NOTEBOOK_COLORS.length];
+}
+
+function getTodayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function getYesterdayIso(): string {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 function formatRelativeTime(timestamp: number): string {
@@ -359,6 +396,16 @@ export default function Home() {
   const [answerMode, setAnswerMode] = useState<AnswerMode>("normal");
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  // Optional Supabase Auth + Synced Study Stats
+  const [user, setUser] = useState<User | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authMessage, setAuthMessage] = useState<{ type: "error" | "success"; text: string } | null>(null);
+  const [studyStats, setStudyStats] = useState<StudyStats>(DEFAULT_STATS);
+
   // Split Desk Mode + Warm Lamp Mode
   const [splitDesk, setSplitDesk] = useState(false);
   const [lampMode, setLampMode] = useState(false);
@@ -428,26 +475,210 @@ export default function Home() {
 
   const getSessionId = useCallback(() => currentSessionId || "default", [currentSessionId]);
 
+  const saveStatsLocal = useCallback((next: StudyStats) => {
+    if (typeof window === "undefined") return;
+    try {
+      localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const syncProfileToCloud = useCallback(
+    async (next: StudyStats, activeUser: User | null) => {
+      if (!supabase || !activeUser) return;
+      await supabase.from("profiles").upsert({
+        id: activeUser.id,
+        email: activeUser.email,
+        streak_count: next.streakCount,
+        focus_minutes_today: next.focusMinutesToday,
+        total_focus_minutes: next.totalFocusMinutes,
+        last_study_date: next.lastStudyDate,
+        updated_at: new Date().toISOString(),
+      });
+    },
+    []
+  );
+
+  const recordFocusSession = useCallback(
+    (minutesCompleted: number) => {
+      const today = getTodayIso();
+      const yesterday = getYesterdayIso();
+      setStudyStats((prev) => {
+        const isToday = prev.lastStudyDate === today;
+        const isYesterday = prev.lastStudyDate === yesterday;
+        const nextStreak = isToday
+          ? Math.max(prev.streakCount, 1)
+          : isYesterday
+          ? prev.streakCount + 1
+          : 1;
+        const next: StudyStats = {
+          streakCount: nextStreak,
+          focusMinutesToday: (isToday ? prev.focusMinutesToday : 0) + minutesCompleted,
+          totalFocusMinutes: prev.totalFocusMinutes + minutesCompleted,
+          lastStudyDate: today,
+        };
+        saveStatsLocal(next);
+        syncProfileToCloud(next, user);
+        return next;
+      });
+    },
+    [saveStatsLocal, syncProfileToCloud, user]
+  );
+
+  // Load local stats on mount
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const raw = localStorage.getItem(STATS_STORAGE_KEY);
+      if (raw) {
+        const parsed: StudyStats = JSON.parse(raw);
+        const today = getTodayIso();
+        setStudyStats({
+          streakCount: parsed.streakCount || 0,
+          focusMinutesToday: parsed.lastStudyDate === today ? parsed.focusMinutesToday || 0 : 0,
+          totalFocusMinutes: parsed.totalFocusMinutes || 0,
+          lastStudyDate: parsed.lastStudyDate || null,
+        });
+      }
+    } catch {
+      // ignore corrupted stats
+    }
+  }, []);
+
+  // Load Supabase Auth session & cloud data when signed in
+  const loadCloudData = useCallback(async (activeUser: User) => {
+    if (!supabase) return;
+    const today = getTodayIso();
+
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("streak_count, focus_minutes_today, total_focus_minutes, last_study_date")
+      .eq("id", activeUser.id)
+      .maybeSingle();
+
+    if (profile) {
+      const loaded: StudyStats = {
+        streakCount: profile.streak_count || 0,
+        focusMinutesToday:
+          profile.last_study_date === today ? profile.focus_minutes_today || 0 : 0,
+        totalFocusMinutes: profile.total_focus_minutes || 0,
+        lastStudyDate: profile.last_study_date || null,
+      };
+      setStudyStats(loaded);
+      saveStatsLocal(loaded);
+    }
+
+    const { data: cloudNotebooks } = await supabase
+      .from("notebooks")
+      .select("id, title, indexed_doc, messages, weak_topics, exam_result, mind_map_result, last_page, updated_at")
+      .eq("user_id", activeUser.id)
+      .order("updated_at", { ascending: false })
+      .limit(20);
+
+    if (cloudNotebooks && cloudNotebooks.length > 0) {
+      const mapped: StudySession[] = cloudNotebooks.map((row) => ({
+        id: row.id,
+        title: row.title,
+        updatedAt: new Date(row.updated_at).getTime(),
+        indexedDoc: row.indexed_doc || null,
+        messages: row.messages || [],
+        weakTopics: row.weak_topics || [],
+        examResult: row.exam_result || null,
+        mindMapResult: row.mind_map_result || null,
+        lastPage: row.last_page || 1,
+      }));
+      setSessions(mapped);
+      try {
+        localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(mapped));
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }, [saveStatsLocal]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data }) => {
+      const activeUser = data.session?.user ?? null;
+      setUser(activeUser);
+      if (activeUser) loadCloudData(activeUser);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      const activeUser = session?.user ?? null;
+      setUser(activeUser);
+      if (activeUser) loadCloudData(activeUser);
+    });
+    return () => {
+      listener.subscription.unsubscribe();
+    };
+  }, [loadCloudData]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supabase) {
+      setAuthMessage({ type: "error", text: "Supabase is not configured in .env.local." });
+      return;
+    }
+    setAuthLoading(true);
+    setAuthMessage(null);
+    try {
+      if (authMode === "signin") {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: authEmail.trim(),
+          password: authPassword,
+        });
+        if (error) setAuthMessage({ type: "error", text: error.message });
+        else {
+          setAuthModalOpen(false);
+          setAuthEmail("");
+          setAuthPassword("");
+        }
+      } else {
+        const { error } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword,
+        });
+        if (error) setAuthMessage({ type: "error", text: error.message });
+        else {
+          setAuthMessage({
+            type: "success",
+            text: "Account created! Check your email to confirm, or sign in if confirmation is off.",
+          });
+        }
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setUser(null);
+  };
+
   // Apply Warm Lamp mode to <html>
   useEffect(() => {
     if (typeof document === "undefined") return;
     document.documentElement.classList.toggle("lamp-mode", lampMode);
   }, [lampMode]);
 
-  // Pomodoro tick
+  // Pomodoro tick (logs focus session when it hits 00:00)
   useEffect(() => {
     if (!timerRunning) return;
     const id = setInterval(() => {
       setTimerSeconds((prev) => {
         if (prev <= 1) {
           setTimerRunning(false);
+          recordFocusSession(timerMinutes);
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => clearInterval(id);
-  }, [timerRunning]);
+  }, [timerRunning, timerMinutes, recordFocusSession]);
 
   const applyTimerMinutes = (mins: number) => {
     const safeMins = Math.min(Math.max(Math.round(mins) || 1, 1), 180);
@@ -481,12 +712,13 @@ export default function Home() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (showTimerMenu) setShowTimerMenu(false);
+        if (authModalOpen) setAuthModalOpen(false);
+        else if (showTimerMenu) setShowTimerMenu(false);
         else if (viewerPage !== null && !splitDesk) setViewerPage(null);
         else if (sidebarOpen) setSidebarOpen(false);
         return;
       }
-      if (e.key === "/" && activeTab === "chat") {
+      if (e.key === "/" && activeTab === "chat" && !authModalOpen) {
         const tag = (e.target as HTMLElement)?.tagName;
         if (tag !== "INPUT" && tag !== "TEXTAREA") {
           e.preventDefault();
@@ -496,7 +728,7 @@ export default function Home() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [viewerPage, splitDesk, sidebarOpen, activeTab, showTimerMenu]);
+  }, [viewerPage, splitDesk, sidebarOpen, activeTab, showTimerMenu, authModalOpen]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -525,33 +757,52 @@ export default function Home() {
     setCurrentSessionId(legacyId);
   }, []);
 
+  // Save current notebook locally & sync to Supabase if signed in
   useEffect(() => {
     if (!currentSessionId || currentSessionId === "default") return;
     if (!indexedDoc && messages.length === 0 && !examResult && !mindMapResult) return;
 
+    const title =
+      indexedDoc?.filename ||
+      (messages[0]?.content ? messages[0].content.slice(0, 38) : "Untitled Notebook");
+
+    const entry: StudySession = {
+      id: currentSessionId,
+      title,
+      updatedAt: Date.now(),
+      indexedDoc,
+      messages,
+      weakTopics,
+      examResult,
+      mindMapResult,
+      lastPage,
+    };
+
     setSessions((prev) => {
-      const title =
-        indexedDoc?.filename ||
-        (messages[0]?.content ? messages[0].content.slice(0, 38) : "Untitled Notebook");
-
-      const entry: StudySession = {
-        id: currentSessionId,
-        title,
-        updatedAt: Date.now(),
-        indexedDoc,
-        messages,
-        weakTopics,
-        examResult,
-        mindMapResult,
-        lastPage,
-      };
-
       const others = prev.filter((s) => s.id !== currentSessionId);
       const next = [entry, ...others].slice(0, 20);
       safeSaveSessions(next);
       return next;
     });
-  }, [currentSessionId, indexedDoc, messages, weakTopics, examResult, mindMapResult, lastPage, safeSaveSessions]);
+
+    if (supabase && user) {
+      supabase
+        .from("notebooks")
+        .upsert({
+          id: currentSessionId,
+          user_id: user.id,
+          title,
+          indexed_doc: indexedDoc,
+          messages,
+          weak_topics: weakTopics,
+          exam_result: examResult,
+          mind_map_result: mindMapResult,
+          last_page: lastPage,
+          updated_at: new Date().toISOString(),
+        })
+        .then(() => {});
+    }
+  }, [currentSessionId, indexedDoc, messages, weakTopics, examResult, mindMapResult, lastPage, safeSaveSessions, user]);
 
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
@@ -619,10 +870,13 @@ export default function Home() {
     setSidebarOpen(false);
   };
 
-  const handleDeleteSession = (e: React.MouseEvent, sessionId: string) => {
+  const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     e.stopPropagation();
     const remaining = sessions.filter((s) => s.id !== sessionId);
     persistSessions(remaining);
+    if (supabase && user) {
+      await supabase.from("notebooks").delete().eq("user_id", user.id).eq("id", sessionId);
+    }
     if (sessionId === currentSessionId) {
       if (remaining.length > 0) handleSelectSession(remaining[0]);
       else handleNewSession();
@@ -1067,7 +1321,7 @@ export default function Home() {
   );
 
   const SidebarContent = (
-    <div className="flex flex-col gap-5 h-full">
+    <div className="flex flex-col gap-4 h-full">
       <div className="flex items-center justify-between px-1 pt-1">
         <div className="flex items-center gap-2.5">
           <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-[#2F5D50] to-[#3E7A69] text-white flex items-center justify-center shadow-sm">
@@ -1096,6 +1350,17 @@ export default function Home() {
             <X className="h-4 w-4" />
           </button>
         </div>
+      </div>
+
+      {/* Study Streak & Focus Minutes Pill */}
+      <div className="rounded-xl border border-[#E6DEC8] bg-[#FCF7EC] px-3 py-2 flex items-center justify-between text-[11px]">
+        <span className="flex items-center gap-1.5 font-semibold text-[#9E6B1E]">
+          <Flame className="h-3.5 w-3.5 text-[#C86446]" />
+          {studyStats.streakCount}d streak
+        </span>
+        <span className="text-[#7D5A1C] font-medium">
+          {studyStats.focusMinutesToday}m today
+        </span>
       </div>
 
       {/* Upload Area */}
@@ -1250,14 +1515,50 @@ export default function Home() {
         )}
       </div>
 
-      <button
-        onClick={() => setMessages([])}
-        disabled={messages.length === 0}
-        className="w-full rounded-xl border border-[#DFDBD0] bg-white/70 hover:bg-white disabled:opacity-40 px-3 py-2 text-xs font-medium text-[#565B57] flex items-center justify-center gap-1.5 transition"
-      >
-        <Trash2 className="h-3.5 w-3.5" />
-        Clear conversation
-      </button>
+      {/* Bottom Actions: Clear + Optional Account Sync */}
+      <div className="space-y-2 pt-2 border-t border-[#E1DCD1]">
+        <button
+          onClick={() => setMessages([])}
+          disabled={messages.length === 0}
+          className="w-full rounded-xl border border-[#DFDBD0] bg-white/70 hover:bg-white disabled:opacity-40 px-3 py-2 text-xs font-medium text-[#565B57] flex items-center justify-center gap-1.5 transition"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Clear conversation
+        </button>
+
+        {user ? (
+          <div className="rounded-xl border border-[#CFE0D9] bg-[#F2F7F4] px-3 py-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="h-6 w-6 rounded-full bg-[#2F5D50] text-white flex items-center justify-center shrink-0">
+                <UserIcon className="h-3.5 w-3.5" />
+              </div>
+              <span className="text-[11px] font-medium text-[#1F2421] truncate">
+                {user.email}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title="Sign out"
+              className="p-1 text-[#707570] hover:text-red-600 transition shrink-0"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMessage(null);
+              setAuthModalOpen(true);
+            }}
+            className="w-full rounded-xl border border-[#CFE0D9] bg-[#EBF2EF] hover:bg-[#2F5D50] hover:text-white px-3 py-2 text-xs font-semibold text-[#2F5D50] flex items-center justify-center gap-1.5 transition"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            Sign in to sync streak
+          </button>
+        )}
+      </div>
     </div>
   );
 
@@ -1293,6 +1594,110 @@ export default function Home() {
             >
               {SidebarContent}
             </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+
+      {/* Optional Sign-In / Sign-Up Modal */}
+     <AnimatePresence>
+        {authModalOpen && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setAuthModalOpen(false)}
+              className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px]"
+            />
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96, y: 8 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.96, y: 8 }}
+                className="pointer-events-auto w-full max-w-sm rounded-2xl border border-[#E4E0D6] bg-white p-6 shadow-2xl space-y-4"
+              >
+
+            
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="font-serif-display text-xl font-medium text-[#1F2421]">
+                    {authMode === "signin" ? "Welcome back" : "Create your account"}
+                  </h2>
+                  <p className="text-xs text-[#6B706C] mt-0.5">
+                    Sync your streak, focus minutes, and notebooks across devices.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(false)}
+                  className="rounded-lg p-1 text-[#707570] hover:bg-[#EEECE5]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleAuthSubmit} className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">Email</label>
+                  <input
+                    type="email"
+                    required
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">Password</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                {authMessage && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-xs ${
+                      authMessage.type === "error"
+                        ? "bg-red-50 text-red-700 border border-red-200"
+                        : "bg-[#EBF2EF] text-[#264D42] border border-[#CFE0D9]"
+                    }`}
+                  >
+                    {authMessage.text}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full rounded-xl bg-[#2F5D50] hover:bg-[#264D42] disabled:bg-[#C9CFCB] py-2.5 text-xs font-semibold text-white flex items-center justify-center gap-2 transition"
+                >
+                  {authLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {authMode === "signin" ? "Sign in" : "Create account"}
+                </button>
+              </form>
+
+              <p className="text-center text-xs text-[#6B706C]">
+                {authMode === "signin" ? "New to StudyDesk?" : "Already have an account?"}{" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode((m) => (m === "signin" ? "signup" : "signin"));
+                    setAuthMessage(null);
+                  }}
+                  className="font-semibold text-[#2F5D50] hover:underline"
+                >
+                  {authMode === "signin" ? "Create account" : "Sign in"}
+                </button>
+              </p>
+            </motion.div>
+            </div>
           </>
         )}
       </AnimatePresence>
